@@ -36,18 +36,20 @@ external_components:
 |---|---|---|
 | `time_id` | the only `time` | The time component whose syncs the server trusts. |
 | `port` | `123` | UDP port to answer on. |
-| `stratum` | `1` | Stratum to report while in sync: 1 for a reference clock such as GPS. |
-| `reference_id` | `GPS` | 1 to 4 ASCII characters reported as the reference. |
-| `max_sync_age` | `1h` | Without a sync for this long the server answers "not synchronized" (stratum 16), so clients stop using it. |
+| `stratum` | `1` | Stratum to report: 1 for a reference clock such as GPS. If `time_id` is SNTP or Home Assistant, use the upstream's stratum + 1. |
+| `reference_id` | `GPS` | 1 to 4 ASCII characters reported as the reference, at stratum 1 only (above it the field is left empty). |
+| `max_sync_age` | `1h` | Without a sync for this long the server stops answering, so clients move to other servers (1 s to 30 days). |
 | `offset` | `0ms` | Added to every timestamp served (0 to 2 s). NMEA time arrives some hundred milliseconds after the second it names, so the clock runs that much late; measure it against a good NTP server and put it here. |
 
 ### How it answers
 
-- Timestamps carry fractions of a second; receive and transmit times are taken separately.
-- Until the time source has synced, and again when the last sync is older than `max_sync_age`, replies say
-  "not synchronized" (leap indicator 3, stratum 16).
+- Timestamps carry fractions of a second; receive and transmit times are taken separately. The receive time is
+  read when the main loop picks the request up, so a busy loop adds half its delay to the client's error.
+- No reply until the time source has synced, and none once the last sync is older than `max_sync_age`: some
+  SNTP clients ignore the "not synchronized" marks of a reply and would take its time anyway.
 - Root dispersion starts at 100 ms after each sync and grows by 15 ppm of the time since.
-- Only client requests (mode 3, version 1 to 4, at least 48 bytes) get a reply, never larger than the request.
+- Only client requests (mode 3, version 1 to 4, at least 48 bytes, from a unicast address and a non-zero port)
+  get a reply, never larger than the request.
 - Logs go through the ESPHome logger (tag `ntp_server`, each reply at VERBOSE).
 
 ## Advanced Usage

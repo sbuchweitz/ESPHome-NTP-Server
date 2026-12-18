@@ -18,8 +18,6 @@ static constexpr uint32_t NTP_UNIX_OFFSET = 2208988800UL;
 static constexpr uint8_t MODE_CLIENT = 3;
 static constexpr uint8_t MODE_SERVER = 4;
 static constexpr uint8_t LEAP_NONE = 0;
-static constexpr uint8_t LEAP_NOT_SYNCED = 3;
-static constexpr uint8_t STRATUM_NOT_SYNCED = 16;
 /// log2 of the clock's resolution in seconds: about 1 ms.
 static constexpr int8_t PRECISION = -10;
 /// How far the clock may be off right after a sync (NMEA time has no sub-second edge without PPS).
@@ -52,7 +50,6 @@ void NTPServer::setup() {
   this->clock_->add_on_time_sync_callback([this]() {
     this->last_sync_ms_ = millis();
     gettimeofday(&this->last_sync_time_, nullptr);
-    this->ever_synced_ = true;
     if (!this->in_sync_) {
       ESP_LOGI(TAG, "Time source in sync, serving stratum %u", this->stratum_);
     }
@@ -70,17 +67,21 @@ void NTPServer::setup() {
   struct sockaddr_storage address;
   socklen_t address_len =
       socket::set_sockaddr(reinterpret_cast<struct sockaddr *>(&address), sizeof(address), "0.0.0.0", this->port_);
-  if (address_len == 0 || this->socket_->bind(reinterpret_cast<struct sockaddr *>(&address), address_len) != 0) {
+  if (address_len == 0) {
+    ESP_LOGE(TAG, "Could not build the listen address");
+  } else if (this->socket_->bind(reinterpret_cast<struct sockaddr *>(&address), address_len) != 0) {
     ESP_LOGE(TAG, "Could not listen on UDP port %u: errno %d", this->port_, errno);
-    this->socket_ = nullptr;
-    this->mark_failed();
+  } else {
+    return;
   }
+  this->socket_ = nullptr;
+  this->mark_failed();
 }
 
 void NTPServer::loop() {
   if (this->in_sync_ && millis() - this->last_sync_ms_ >= this->max_sync_age_ms_) {
     this->in_sync_ = false;
-    ESP_LOGW(TAG, "No time sync for %" PRIu32 " s, answering as not synchronized", this->max_sync_age_ms_ / 1000);
+    ESP_LOGW(TAG, "No time sync for %" PRIu32 " s, not answering until the next one", this->max_sync_age_ms_ / 1000);
   }
   if (this->socket_ == nullptr)
     return;
@@ -108,22 +109,32 @@ void NTPServer::answer_(const uint8_t *request, size_t len, const struct sockadd
   // Answer clients only: never reply to server or broadcast packets.
   if (mode != MODE_CLIENT || version < 1 || version > 4)
     return;
+  if (source->sa_family == AF_INET) {
+    const auto *from = reinterpret_cast<const struct sockaddr_in *>(source);
+    if (from->sin_port == 0 || from->sin_addr.s_addr == 0 || from->sin_addr.s_addr == 0xFFFFFFFF)
+      return;
+  }
+  // Out of sync: stay silent. Some SNTP clients ignore the "not synchronized" marks
+  // (leap indicator 3, stratum 16) and would take whatever time the reply carries.
+  if (!this->in_sync_) {
+    ESP_LOGV(TAG, "Not in sync, request ignored");
+    return;
+  }
 
   uint8_t reply[NTP_PACKET_SIZE] = {};
-  reply[0] = ((this->in_sync_ ? LEAP_NONE : LEAP_NOT_SYNCED) << 6) | (version << 3) | MODE_SERVER;
-  reply[1] = this->in_sync_ ? this->stratum_ : STRATUM_NOT_SYNCED;
+  reply[0] = (LEAP_NONE << 6) | (version << 3) | MODE_SERVER;
+  reply[1] = this->stratum_;
   reply[2] = request[2];  // poll interval: echo the client's
   reply[3] = static_cast<uint8_t>(PRECISION);
   // Root delay (4-7) stays 0: the reference clock is attached directly.
-  uint64_t dispersion_us = MAX_DISPERSION_US;
-  if (this->ever_synced_) {
-    uint64_t age_us = static_cast<uint64_t>(millis() - this->last_sync_ms_) * 1000;
-    dispersion_us = std::min(BASE_DISPERSION_US + age_us * DRIFT_PPM / 1000000, MAX_DISPERSION_US);
-  }
+  // in_sync_ means the last sync is at most max_sync_age (30 days) old: no millis() wrap.
+  uint64_t age_us = static_cast<uint64_t>(millis() - this->last_sync_ms_) * 1000;
+  uint64_t dispersion_us = std::min(BASE_DISPERSION_US + age_us * DRIFT_PPM / 1000000, MAX_DISPERSION_US);
   put_u32(reply + 8, static_cast<uint32_t>((dispersion_us << 16) / 1000000));  // NTP short format, 16.16 s
-  memcpy(reply + 12, this->reference_id_, sizeof(this->reference_id_));
-  if (this->ever_synced_)
-    put_timestamp(reply + 16, this->with_offset_(this->last_sync_time_));
+  // Above stratum 1 the reference ID would have to be the upstream server's address: leave it 0.
+  if (this->stratum_ == 1)
+    memcpy(reply + 12, this->reference_id_, sizeof(this->reference_id_));
+  put_timestamp(reply + 16, this->with_offset_(this->last_sync_time_));
   memcpy(reply + 24, request + 40, 8);  // originate: the client's transmit timestamp
   put_timestamp(reply + 32, received);
   put_timestamp(reply + 40, this->now_());

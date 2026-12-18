@@ -28,14 +28,16 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(NTPServer),
             cv.GenerateID(CONF_TIME_ID): cv.use_id(time.RealTimeClock),
-            cv.Optional(CONF_PORT, default=123): cv.port,
-            # Stratum while the time source is in sync: 1 for a reference clock such as GPS.
+            cv.Optional(CONF_PORT, default=123): cv.int_range(min=1, max=65535),
+            # 1 for a reference clock such as GPS; upstream stratum + 1 for anything else.
             cv.Optional(CONF_STRATUM, default=1): cv.int_range(min=1, max=15),
+            # Sent at stratum 1 only: above it the field would have to be the upstream's address.
             cv.Optional(CONF_REFERENCE_ID, default="GPS"): _reference_id,
-            # Without a sync for this long the server answers "not synchronized" (stratum 16).
-            cv.Optional(
-                CONF_MAX_SYNC_AGE, default="1h"
-            ): cv.positive_time_period_milliseconds,
+            # Without a sync for this long the server stops answering.
+            cv.Optional(CONF_MAX_SYNC_AGE, default="1h"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=cv.TimePeriod(seconds=1), max=cv.TimePeriod(days=30)),
+            ),
             # Added to every timestamp served, to make up for a time source that sets the
             # clock late (NMEA time arrives some hundred milliseconds after its second).
             cv.Optional(CONF_OFFSET, default="0ms"): cv.All(

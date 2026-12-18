@@ -42,9 +42,7 @@ class NTPServer : public Component {
   uint32_t max_sync_age_ms_{3600000};
   int32_t offset_us_{0};
 
-  /// The time source has synced the clock at least once since boot.
-  bool ever_synced_{false};
-  /// The last sync is younger than max_sync_age_ms_: serve as good time.
+  /// The last sync is younger than max_sync_age_ms_: answer requests.
   bool in_sync_{false};
   uint32_t last_sync_ms_{0};
   struct timeval last_sync_time_ {};
