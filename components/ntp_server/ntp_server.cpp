@@ -1,12 +1,14 @@
 #include "ntp_server.h"
 
-#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include "esphome/core/time.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
+#include <sys/time.h>
 
 namespace esphome::ntp_server {
 
@@ -20,11 +22,23 @@ static constexpr uint8_t MODE_SERVER = 4;
 static constexpr uint8_t LEAP_NONE = 0;
 /// log2 of the clock's resolution in seconds: about 1 ms.
 static constexpr int8_t PRECISION = -10;
+/// Root dispersion right after a pulse-edge sync: the edge is good to microseconds.
+static constexpr uint64_t PPS_ACCURACY_US = 1000;
 /// How fast the dispersion grows after a sync, as NTP assumes for a free-running clock (15 ppm).
 static constexpr uint64_t DRIFT_PPM = 15;
 static constexpr uint64_t MAX_DISPERSION_US = 16000000;
 /// Requests handled per loop() call at most, so a flood cannot starve other components.
 static constexpr int MAX_REQUESTS_PER_LOOP = 4;
+/// Two samples at least this far apart give the local oscillator's frequency error.
+static constexpr uint64_t FREQ_BASELINE_US = 1024ULL * 1000000;
+/// A sample further than this from the running clock restarts the frequency measurement.
+static constexpr int64_t STEP_US = 100000;
+/// A pulse counts when it comes 1 s after the previous one, give or take this.
+static constexpr int32_t PPS_TOLERANCE_US = 1000;
+/// Pulses in a row, each followed by its sentence, before the pulse is trusted.
+static constexpr uint8_t PPS_STREAK_NEEDED = 3;
+/// Sentences per block when measuring the sentence delay after the pulse.
+static constexpr uint8_t DELAY_BLOCK = 64;
 
 static void put_u32(uint8_t *p, uint32_t value) {
   p[0] = value >> 24;
@@ -34,9 +48,15 @@ static void put_u32(uint8_t *p, uint32_t value) {
 }
 
 /// NTP timestamp: 32 bits of seconds since 1900, 32 bits of fraction.
-static void put_timestamp(uint8_t *p, const struct timeval &tv) {
-  put_u32(p, static_cast<uint32_t>(tv.tv_sec) + NTP_UNIX_OFFSET);
-  put_u32(p + 4, static_cast<uint32_t>((static_cast<uint64_t>(tv.tv_usec) << 32) / 1000000));
+static void put_timestamp(uint8_t *p, int64_t unix_us) {
+  int64_t seconds = unix_us / 1000000;
+  int64_t micros = unix_us % 1000000;
+  if (micros < 0) {
+    micros += 1000000;
+    seconds -= 1;
+  }
+  put_u32(p, static_cast<uint32_t>(seconds) + NTP_UNIX_OFFSET);
+  put_u32(p + 4, static_cast<uint32_t>((static_cast<uint64_t>(micros) << 32) / 1000000));
 }
 
 void NTPServer::set_reference_id(const char *id) {
@@ -44,23 +64,160 @@ void NTPServer::set_reference_id(const char *id) {
   memcpy(this->reference_id_, id, std::min(strlen(id), sizeof(this->reference_id_)));
 }
 
-void NTPServer::set_time(time::RealTimeClock *clock) {
-  this->clock_ = clock;
-  // Registered here rather than in setup(): components set up earlier (GPS) already run while
-  // setup() waits for WiFi, and the first sync would otherwise be missed until the next one.
-  clock->add_on_time_sync_callback([this]() { this->on_sync_(); });
-}
-
-void NTPServer::on_sync_() {
+void NTPServer::synced_(bool pps) {
   this->last_sync_ms_ = millis();
-  gettimeofday(&this->last_sync_time_, nullptr);
+  this->last_sync_utc_us_ = this->utc_now_us_();
   if (!this->in_sync_) {
-    ESP_LOGI(TAG, "Time source in sync, serving stratum %u", this->stratum_);
+#ifdef USE_NTP_SERVER_GPS
+    ESP_LOGI(TAG, "In sync (%s), serving stratum %u", pps ? "pulse" : "sentences", this->stratum_);
+#else
+    ESP_LOGI(TAG, "In sync, serving stratum %u", this->stratum_);
+#endif
+  } else if (pps && !this->last_sync_pps_) {
+    ESP_LOGI(TAG, "Pulse locked");
+  } else if (!pps && this->last_sync_pps_) {
+    ESP_LOGW(TAG, "Pulse lost, following the sentences alone");
   }
+  this->last_sync_pps_ = pps;
   this->in_sync_ = true;
 }
 
+#ifdef USE_NTP_SERVER_TIME
+void NTPServer::set_time(time::RealTimeClock *clock) {
+  this->clock_ = clock;
+  // Registered here rather than in setup(): components set up earlier already run while setup()
+  // waits for WiFi, and the first sync would otherwise be missed until the next one.
+  clock->add_on_time_sync_callback([this]() { this->synced_(false); });
+}
+#endif
+
+int64_t NTPServer::utc_now_us_() {
+#ifdef USE_NTP_SERVER_GPS
+  uint64_t mono = this->mono_us_();
+  int64_t elapsed = static_cast<int64_t>(mono - this->k_mono_);
+  return static_cast<int64_t>(mono) + this->k_us_ + static_cast<int64_t>(this->freq_ * static_cast<double>(elapsed));
+#else
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  return static_cast<int64_t>(tv.tv_sec) * 1000000 + tv.tv_usec + this->offset_us_;
+#endif
+}
+
+#ifdef USE_NTP_SERVER_GPS
+uint64_t NTPServer::mono_us_() {
+  uint32_t now = micros();
+  if (now < this->mono_last_)
+    this->mono_high_ += 1ULL << 32;
+  this->mono_last_ = now;
+  return this->mono_high_ | now;
+}
+
+void NTPServer::on_update(const gps::GPSData &data) {
+  // ESPHome takes time and date only from RMC sentences with a fix (status A).
+  if (!data.is_updated(gps::GPS_FIELD_TIME) || !data.is_updated(gps::GPS_FIELD_DATE) || data.year < 2025)
+    return;
+  uint64_t arrival = this->mono_us_();
+  ESPTime t{};
+  t.year = data.year;
+  t.month = data.month;
+  t.day_of_month = data.day;
+  t.hour = data.hour;
+  t.minute = data.minute;
+  t.second = data.second;
+  t.recalc_timestamp_utc(false);
+  // Whole seconds: at the default 1 Hz the module names the second its pulse starts.
+  int64_t utc_us = static_cast<int64_t>(t.timestamp) * 1000000;
+
+#ifdef USE_NTP_SERVER_PPS
+  if (this->pps_pin_ != nullptr) {
+    uint32_t count, edge;
+    do {
+      count = this->pps_count_;
+      edge = this->pps_edge_us_;
+    } while (count != this->pps_count_);
+    // The pulse marks the start of the second the following sentence names.
+    uint32_t edge_age = static_cast<uint32_t>(arrival) - edge;
+    bool periodic = count - this->pps_prev_count_ == 1 &&
+                    std::abs(static_cast<int32_t>(edge - this->pps_prev_edge_us_) - 1000000) <= PPS_TOLERANCE_US;
+    if (periodic && edge_age < 1000000) {
+      if (this->pps_streak_ < UINT8_MAX)
+        this->pps_streak_++;
+    } else {
+      this->pps_streak_ = 0;
+    }
+    this->pps_prev_count_ = count;
+    this->pps_prev_edge_us_ = edge;
+    if (this->pps_streak_ >= PPS_STREAK_NEEDED) {
+      int32_t delay = static_cast<int32_t>(edge_age);
+      this->delay_block_min_us_ = std::min(this->delay_block_min_us_, delay);
+      if (++this->delay_block_count_ >= DELAY_BLOCK) {
+        if (this->measured_delay_us_ < 0)
+          ESP_LOGI(TAG, "Sentences arrive %" PRId32 " ms after the pulse", this->delay_block_min_us_ / 1000);
+        this->measured_delay_us_ = this->delay_block_min_us_;
+        this->delay_block_min_us_ = INT32_MAX;
+        this->delay_block_count_ = 0;
+      }
+      uint64_t edge_mono = arrival - edge_age;
+      this->sentence_count_ = 0;  // start the sentence-only window afresh when the pulse goes
+      this->apply_(utc_us - static_cast<int64_t>(edge_mono), edge_mono, true);
+      return;
+    }
+  }
+  int32_t delay = this->measured_delay_us_ >= 0 ? this->measured_delay_us_ : this->offset_us_;
+#else
+  int32_t delay = this->offset_us_;
+#endif
+
+  // Without a pulse: the second started when the sentence arrived, minus its delay.
+  uint64_t start = arrival - static_cast<uint64_t>(delay);
+  this->sentence_k_[this->sentence_next_] = utc_us - static_cast<int64_t>(start);
+  this->sentence_next_ = (this->sentence_next_ + 1) % SENTENCE_WINDOW;
+  if (this->sentence_count_ < SENTENCE_WINDOW)
+    this->sentence_count_++;
+  int64_t best = INT64_MIN;
+  for (uint8_t i = 0; i < this->sentence_count_; i++)
+    best = std::max(best, this->sentence_k_[i]);
+  this->apply_(best, start, false);
+}
+
+void NTPServer::apply_(int64_t k, uint64_t mono, bool pps) {
+  int64_t since_last = static_cast<int64_t>(mono - this->k_mono_);
+  int64_t predicted = this->k_us_ + static_cast<int64_t>(this->freq_ * static_cast<double>(since_last));
+  bool step = this->have_k_ && std::llabs(k - predicted) > STEP_US;
+  if (step)
+    ESP_LOGW(TAG, "Clock off by more than %" PRId64 " ms, stepping", STEP_US / 1000);
+  if (!this->have_anchor_ || step) {
+    this->have_anchor_ = true;
+    this->anchor_k_ = k;
+    this->anchor_mono_ = mono;
+  } else if (mono - this->anchor_mono_ >= FREQ_BASELINE_US) {
+    this->freq_ = static_cast<double>(k - this->anchor_k_) / static_cast<double>(mono - this->anchor_mono_);
+    ESP_LOGD(TAG, "Local clock runs %.2f ppm %s", std::abs(this->freq_) * 1e6, this->freq_ > 0 ? "slow" : "fast");
+    this->anchor_k_ = k;
+    this->anchor_mono_ = mono;
+  }
+  this->k_us_ = k;
+  this->k_mono_ = mono;
+  this->have_k_ = true;
+  this->synced_(pps);
+}
+#endif
+
+#ifdef USE_NTP_SERVER_PPS
+void IRAM_ATTR NTPServer::pps_isr_(NTPServer *self) {
+  self->pps_edge_us_ = micros();
+  self->pps_count_ = self->pps_count_ + 1;
+}
+#endif
+
 void NTPServer::setup() {
+#ifdef USE_NTP_SERVER_PPS
+  if (this->pps_pin_ != nullptr) {
+    this->pps_pin_->setup();
+    this->pps_pin_->attach_interrupt(NTPServer::pps_isr_, this, gpio::INTERRUPT_RISING_EDGE);
+  }
+#endif
+
   // IPv4 only: raw lwIP (ESP8266) can have IPv6 enabled without IPv6 sockets.
   this->socket_ = socket::socket_udp_loop_monitored(AF_INET, IPPROTO_IP);
   if (this->socket_ == nullptr) {
@@ -84,9 +241,12 @@ void NTPServer::setup() {
 }
 
 void NTPServer::loop() {
+#ifdef USE_NTP_SERVER_GPS
+  this->mono_us_();  // keep the 64-bit counter's wrap tracking current
+#endif
   if (this->in_sync_ && millis() - this->last_sync_ms_ >= this->max_sync_age_ms_) {
     this->in_sync_ = false;
-    ESP_LOGW(TAG, "No time sync for %" PRIu32 " s, not answering until the next one", this->max_sync_age_ms_ / 1000);
+    ESP_LOGW(TAG, "No sync for %" PRIu32 " s, not answering until the next one", this->max_sync_age_ms_ / 1000);
   }
   if (this->socket_ == nullptr)
     return;
@@ -100,13 +260,13 @@ void NTPServer::loop() {
                                           &source_len);
     if (len < 0)
       break;
-    struct timeval received = this->now_();
+    int64_t received = this->utc_now_us_();
     this->answer_(request, len, reinterpret_cast<struct sockaddr *>(&source), source_len, received);
   }
 }
 
 void NTPServer::answer_(const uint8_t *request, size_t len, const struct sockaddr *source, socklen_t source_len,
-                        const struct timeval &received) {
+                        int64_t received_us) {
   if (len < NTP_PACKET_SIZE)
     return;
   uint8_t version = (request[0] >> 3) & 0x07;
@@ -134,35 +294,22 @@ void NTPServer::answer_(const uint8_t *request, size_t len, const struct sockadd
   // Root delay (4-7) stays 0: the reference clock is attached directly.
   // in_sync_ means the last sync is at most max_sync_age (30 days) old: no millis() wrap.
   uint64_t age_us = static_cast<uint64_t>(millis() - this->last_sync_ms_) * 1000;
-  uint64_t dispersion_us =
-      std::min(static_cast<uint64_t>(this->accuracy_ms_) * 1000 + age_us * DRIFT_PPM / 1000000, MAX_DISPERSION_US);
+  uint64_t base_us = this->last_sync_pps_ ? PPS_ACCURACY_US : static_cast<uint64_t>(this->accuracy_ms_) * 1000;
+  uint64_t dispersion_us = std::min(base_us + age_us * DRIFT_PPM / 1000000, MAX_DISPERSION_US);
   put_u32(reply + 8, static_cast<uint32_t>((dispersion_us << 16) / 1000000));  // NTP short format, 16.16 s
   // Above stratum 1 the reference ID would have to be the upstream server's address: leave it 0.
   if (this->stratum_ == 1)
     memcpy(reply + 12, this->reference_id_, sizeof(this->reference_id_));
-  put_timestamp(reply + 16, this->with_offset_(this->last_sync_time_));
+  put_timestamp(reply + 16, this->last_sync_utc_us_);
   memcpy(reply + 24, request + 40, 8);  // originate: the client's transmit timestamp
-  put_timestamp(reply + 32, received);
-  put_timestamp(reply + 40, this->now_());
+  put_timestamp(reply + 32, received_us);
+  put_timestamp(reply + 40, this->utc_now_us_());
 
   if (this->socket_->sendto(reply, sizeof(reply), 0, source, source_len) < 0) {
     ESP_LOGV(TAG, "Could not send reply: errno %d", errno);
     return;
   }
   ESP_LOGV(TAG, "Answered a request, stratum %u", reply[1]);
-}
-
-struct timeval NTPServer::with_offset_(struct timeval tv) const {
-  int64_t us = static_cast<int64_t>(tv.tv_sec) * 1000000 + tv.tv_usec + this->offset_us_;
-  tv.tv_sec = us / 1000000;
-  tv.tv_usec = us % 1000000;
-  return tv;
-}
-
-struct timeval NTPServer::now_() const {
-  struct timeval tv;
-  gettimeofday(&tv, nullptr);
-  return this->with_offset_(tv);
 }
 
 void NTPServer::dump_config() {
@@ -173,9 +320,18 @@ void NTPServer::dump_config() {
                 "  Reference ID: %.4s\n"
                 "  Max sync age: %" PRIu32 " s\n"
                 "  Offset: %" PRId32 " ms\n"
-                "  Accuracy: %" PRIu32 " ms",
+                "  Accuracy without pulse: %" PRIu32 " ms",
                 this->port_, this->stratum_, reinterpret_cast<const char *>(this->reference_id_),
                 this->max_sync_age_ms_ / 1000, this->offset_us_ / 1000, this->accuracy_ms_);
+#ifdef USE_NTP_SERVER_GPS
+  ESP_LOGCONFIG(TAG, "  Source: GPS sentences");
+#endif
+#ifdef USE_NTP_SERVER_PPS
+  LOG_PIN("  Pulse pin: ", this->pps_pin_);
+#endif
+#ifdef USE_NTP_SERVER_TIME
+  ESP_LOGCONFIG(TAG, "  Source: time component");
+#endif
   if (this->is_failed())
     ESP_LOGE(TAG, "  Not listening");
 }

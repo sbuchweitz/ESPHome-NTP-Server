@@ -4,23 +4,28 @@ Adds NTP capabilities to the ESPHome platform.
 
 ## Basic Usage
 
-Host an NTP server from an ESP device. Works with any time source in the ESPHome ecosystem, on ESP8266 and ESP32
-(Arduino or ESP-IDF).
+Host an NTP server from an ESP device, on ESP8266 and ESP32 (Arduino or ESP-IDF).
 
-Example using GPS time source:
+### With a GPS module (best)
+
+The server follows the module's time sentences itself and, if its pulse-per-second (PPS) output is wired
+to a GPIO, the pulse edges. With the pulse it is good to well under a millisecond; without it, to the
+sentence timing (tens of milliseconds once `offset` is right).
 
 ```yaml
 uart:
   baud_rate: 9600
   rx_pin: 16
-  tx_pin: 17
 gps:
+  id: gps_module
 
 ntp_server:
-
-time:
-  - platform: gps
-    id: gps_time
+  gps_id: gps_module
+  pps_pin:              # optional: the module's PPS output
+    number: 4
+    mode:
+      input: true
+      pullup: true      # keeps an unwired pin quiet
 
 external_components:
   source:
@@ -30,28 +35,50 @@ external_components:
   components: [ ntp_server ]
 ```
 
+### With any other time source
+
+Serves the device clock that a `time` component keeps (SNTP, Home Assistant, GPS through ESPHome's
+`time: platform: gps`). ESPHome steps that clock only when it is more than a second off, so expect about
+a second.
+
+```yaml
+time:
+  - platform: sntp
+    id: sntp_time
+
+ntp_server:
+  time_id: sntp_time
+  stratum: 3            # the upstream's stratum + 1
+```
+
 ### Options
 
 | Option | Default | Meaning |
 |---|---|---|
-| `time_id` | the only `time` | The time component whose syncs the server trusts. |
+| `gps_id` | | The GPS component to follow. Set this or `time_id`. |
+| `pps_pin` | | GPIO wired to the GPS module's PPS output (rising edge at the start of each second). Needs `gps_id`. |
+| `time_id` | | The time component whose clock to serve. |
 | `port` | `123` | UDP port to answer on. |
-| `stratum` | `1` | Stratum to report: 1 for a reference clock such as GPS. If `time_id` is SNTP or Home Assistant, use the upstream's stratum + 1. |
+| `stratum` | `1` | Stratum to report: 1 for a reference clock such as GPS, else the upstream's stratum + 1. |
 | `reference_id` | `GPS` | 1 to 4 ASCII characters reported as the reference, at stratum 1 only (above it the field is left empty). |
-| `max_sync_age` | `1h` | Without a sync for this long the server stops answering, so clients move to other servers (1 s to 30 days). |
-| `accuracy` | `1s` | How far the served time may be off right after a sync, sent as root dispersion. ESPHome steps the clock only when it is more than a second off, so 1 s is honest for GPS NMEA time. Clients weigh servers by it: a smaller value than the truth makes them prefer this server over better ones. |
-| `offset` | `0ms` | Added to every timestamp served (0 to 2 s). NMEA time arrives some hundred milliseconds after the second it names, so the clock runs that much late; measure it against a good NTP server and put it here. |
+| `max_sync_age` | `1h` | Without a sync for this long the server stops answering, so clients move to other servers (1 s to 30 days). With `gps_id` a sync is every sentence with a fix. |
+| `offset` | `0ms` | With `gps_id`: how long after its second the time sentence arrives (0 to 2 s), used until the pulse has measured it. Measure it against a good NTP server: if the served time is late by X, add X. With `time_id`: added to every timestamp served. |
+| `accuracy` | `100ms` with `gps_id`, `1s` with `time_id` | How far the served time may be off right after a sync when there is no pulse, sent as root dispersion. With the pulse it is 1 ms. Clients weigh servers by it: a smaller value than the truth makes them prefer this server over better ones. |
 
 ### How it answers
 
+- With `gps_id` the server keeps its own clock on the microsecond counter, set by every sentence with a fix
+  (at the pulse edge when the pulse has been regular for three seconds), and runs on with the measured
+  frequency error of the ESP's oscillator when the fix is lost.
 - Timestamps carry fractions of a second; receive and transmit times are taken separately. The receive time is
   read when the main loop picks the request up, so a busy loop adds half its delay to the client's error.
-- No reply until the time source has synced, and none once the last sync is older than `max_sync_age`: some
-  SNTP clients ignore the "not synchronized" marks of a reply and would take its time anyway.
-- Root dispersion starts at `accuracy` after each sync and grows by 15 ppm of the time since.
+- No reply until the first sync, and none once the last sync is older than `max_sync_age`: some SNTP clients
+  ignore the "not synchronized" marks of a reply and would take its time anyway.
+- Root dispersion starts at 1 ms (pulse) or `accuracy` after each sync and grows by 15 ppm of the time since.
 - Only client requests (mode 3, version 1 to 4, at least 48 bytes, from a unicast address and a non-zero port)
   get a reply, never larger than the request.
-- Logs go through the ESPHome logger (tag `ntp_server`, each reply at VERBOSE).
+- Logs go through the ESPHome logger (tag `ntp_server`): sync and pulse changes at INFO, the measured sentence
+  delay at INFO, the oscillator's frequency error at DEBUG, each reply at VERBOSE.
 
 ## Advanced Usage
 
