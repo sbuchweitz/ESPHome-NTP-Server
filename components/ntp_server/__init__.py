@@ -11,6 +11,7 @@ CONF_STRATUM = "stratum"
 CONF_REFERENCE_ID = "reference_id"
 CONF_MAX_SYNC_AGE = "max_sync_age"
 CONF_OFFSET = "offset"
+CONF_ACCURACY = "accuracy"
 
 ntp_server_ns = cg.esphome_ns.namespace("ntp_server")
 NTPServer = ntp_server_ns.class_("NTPServer", cg.Component)
@@ -43,6 +44,14 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_OFFSET, default="0ms"): cv.All(
                 cv.time_period, cv.Range(min=cv.TimePeriod(), max=cv.TimePeriod(seconds=2))
             ),
+            # How far the served time may be off right after a sync, sent as root dispersion.
+            # ESPHome steps the clock only when it is more than a second off, so 1 s is honest
+            # for GPS NMEA time. Clients weigh the server by it: too small a value makes them
+            # prefer this server over better ones.
+            cv.Optional(CONF_ACCURACY, default="1s"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=cv.TimePeriod(milliseconds=1), max=cv.TimePeriod(seconds=16)),
+            ),
         }
     ).extend(cv.COMPONENT_SCHEMA),
     socket.consume_sockets(1, "ntp_server", socket.SocketType.UDP),
@@ -59,3 +68,4 @@ async def to_code(config):
     cg.add(var.set_reference_id(config[CONF_REFERENCE_ID]))
     cg.add(var.set_max_sync_age(config[CONF_MAX_SYNC_AGE].total_milliseconds))
     cg.add(var.set_offset_us(int(config[CONF_OFFSET].total_microseconds)))
+    cg.add(var.set_accuracy_ms(config[CONF_ACCURACY].total_milliseconds))

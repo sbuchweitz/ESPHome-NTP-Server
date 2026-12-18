@@ -20,8 +20,6 @@ static constexpr uint8_t MODE_SERVER = 4;
 static constexpr uint8_t LEAP_NONE = 0;
 /// log2 of the clock's resolution in seconds: about 1 ms.
 static constexpr int8_t PRECISION = -10;
-/// How far the clock may be off right after a sync (NMEA time has no sub-second edge without PPS).
-static constexpr uint64_t BASE_DISPERSION_US = 100000;
 /// How fast the dispersion grows after a sync, as NTP assumes for a free-running clock (15 ppm).
 static constexpr uint64_t DRIFT_PPM = 15;
 static constexpr uint64_t MAX_DISPERSION_US = 16000000;
@@ -136,7 +134,8 @@ void NTPServer::answer_(const uint8_t *request, size_t len, const struct sockadd
   // Root delay (4-7) stays 0: the reference clock is attached directly.
   // in_sync_ means the last sync is at most max_sync_age (30 days) old: no millis() wrap.
   uint64_t age_us = static_cast<uint64_t>(millis() - this->last_sync_ms_) * 1000;
-  uint64_t dispersion_us = std::min(BASE_DISPERSION_US + age_us * DRIFT_PPM / 1000000, MAX_DISPERSION_US);
+  uint64_t dispersion_us =
+      std::min(static_cast<uint64_t>(this->accuracy_ms_) * 1000 + age_us * DRIFT_PPM / 1000000, MAX_DISPERSION_US);
   put_u32(reply + 8, static_cast<uint32_t>((dispersion_us << 16) / 1000000));  // NTP short format, 16.16 s
   // Above stratum 1 the reference ID would have to be the upstream server's address: leave it 0.
   if (this->stratum_ == 1)
@@ -173,9 +172,10 @@ void NTPServer::dump_config() {
                 "  Stratum when in sync: %u\n"
                 "  Reference ID: %.4s\n"
                 "  Max sync age: %" PRIu32 " s\n"
-                "  Offset: %" PRId32 " ms",
+                "  Offset: %" PRId32 " ms\n"
+                "  Accuracy: %" PRIu32 " ms",
                 this->port_, this->stratum_, reinterpret_cast<const char *>(this->reference_id_),
-                this->max_sync_age_ms_ / 1000, this->offset_us_ / 1000);
+                this->max_sync_age_ms_ / 1000, this->offset_us_ / 1000, this->accuracy_ms_);
   if (this->is_failed())
     ESP_LOGE(TAG, "  Not listening");
 }

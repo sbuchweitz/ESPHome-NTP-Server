@@ -25,6 +25,7 @@ class NTPServer : public Component {
   void set_reference_id(const char *id);
   void set_max_sync_age(uint32_t ms) { this->max_sync_age_ms_ = ms; }
   void set_offset_us(int32_t offset_us) { this->offset_us_ = offset_us; }
+  void set_accuracy_ms(uint32_t accuracy_ms) { this->accuracy_ms_ = accuracy_ms; }
 
  protected:
   void on_sync_();
@@ -42,6 +43,7 @@ class NTPServer : public Component {
   uint8_t reference_id_[4]{};
   uint32_t max_sync_age_ms_{3600000};
   int32_t offset_us_{0};
+  uint32_t accuracy_ms_{1000};
 
   /// The last sync is younger than max_sync_age_ms_: answer requests.
   bool in_sync_{false};
