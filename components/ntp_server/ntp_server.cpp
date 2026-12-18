@@ -31,8 +31,15 @@ static constexpr uint64_t MAX_DISPERSION_US = 16000000;
 static constexpr int MAX_REQUESTS_PER_LOOP = 4;
 /// Two samples at least this far apart give the local oscillator's frequency error.
 static constexpr uint64_t FREQ_BASELINE_US = 1024ULL * 1000000;
-/// A sample further than this from the running clock restarts the frequency measurement.
+/// A sample further than this from the running clock is a step.
 static constexpr int64_t STEP_US = 100000;
+/// Sentences in a row that must agree on a step before it is taken: a single one may just be late.
+static constexpr uint8_t STEP_CONFIRM = 3;
+/// A measured frequency error beyond this is a measurement fault, not the oscillator.
+static constexpr double MAX_FREQ = 500e-6;
+/// The pulse and the sentence must agree on the start of the second within this, else the pulse
+/// belongs to another second (the sentence came more than a second after its pulse).
+static constexpr int64_t PPS_MATCH_US = 500000;
 /// A pulse counts when it comes 1 s after the previous one, give or take this.
 static constexpr int32_t PPS_TOLERANCE_US = 1000;
 /// Pulses in a row, each followed by its sentence, before the pulse is trusted.
@@ -129,6 +136,14 @@ void NTPServer::on_update(const gps::GPSData &data) {
   int64_t utc_us = static_cast<int64_t>(t.timestamp) * 1000000;
 
 #ifdef USE_NTP_SERVER_PPS
+  int32_t delay = this->measured_delay_us_ >= 0 ? this->measured_delay_us_ : this->offset_us_;
+#else
+  int32_t delay = this->offset_us_;
+#endif
+  // Where the sentence alone puts the start of its second.
+  uint64_t start = arrival - static_cast<uint64_t>(delay);
+
+#ifdef USE_NTP_SERVER_PPS
   if (this->pps_pin_ != nullptr) {
     uint32_t count, edge;
     do {
@@ -147,9 +162,16 @@ void NTPServer::on_update(const gps::GPSData &data) {
     }
     this->pps_prev_count_ = count;
     this->pps_prev_edge_us_ = edge;
+    uint64_t edge_mono = arrival - edge_age;
+    if (this->pps_streak_ >= PPS_STREAK_NEEDED &&
+        std::llabs(static_cast<int64_t>(start) - static_cast<int64_t>(edge_mono)) > PPS_MATCH_US) {
+      ESP_LOGW(TAG, "Pulse and sentence disagree on the second by %" PRId64 " ms; check offset",
+               (static_cast<int64_t>(start) - static_cast<int64_t>(edge_mono)) / 1000);
+      this->pps_streak_ = 0;
+    }
     if (this->pps_streak_ >= PPS_STREAK_NEEDED) {
-      int32_t delay = static_cast<int32_t>(edge_age);
-      this->delay_block_min_us_ = std::min(this->delay_block_min_us_, delay);
+      int32_t edge_delay = static_cast<int32_t>(edge_age);
+      this->delay_block_min_us_ = std::min(this->delay_block_min_us_, edge_delay);
       if (++this->delay_block_count_ >= DELAY_BLOCK) {
         if (this->measured_delay_us_ < 0)
           ESP_LOGI(TAG, "Sentences arrive %" PRId32 " ms after the pulse", this->delay_block_min_us_ / 1000);
@@ -157,20 +179,27 @@ void NTPServer::on_update(const gps::GPSData &data) {
         this->delay_block_min_us_ = INT32_MAX;
         this->delay_block_count_ = 0;
       }
-      uint64_t edge_mono = arrival - edge_age;
-      this->sentence_count_ = 0;  // start the sentence-only window afresh when the pulse goes
+      // Start the sentence-only window afresh for when the pulse goes.
+      this->sentence_count_ = 0;
+      this->sentence_next_ = 0;
+      this->sentence_jumps_ = 0;
       this->apply_(utc_us - static_cast<int64_t>(edge_mono), edge_mono, true);
       return;
     }
   }
-  int32_t delay = this->measured_delay_us_ >= 0 ? this->measured_delay_us_ : this->offset_us_;
-#else
-  int32_t delay = this->offset_us_;
 #endif
 
   // Without a pulse: the second started when the sentence arrived, minus its delay.
-  uint64_t start = arrival - static_cast<uint64_t>(delay);
-  this->sentence_k_[this->sentence_next_] = utc_us - static_cast<int64_t>(start);
+  int64_t k = utc_us - static_cast<int64_t>(start);
+  if (this->have_k_ && std::llabs(k - this->predict_k_(start)) > STEP_US) {
+    // One sentence may just be late (busy loop); a jump that persists is real.
+    if (++this->sentence_jumps_ < STEP_CONFIRM)
+      return;
+    this->sentence_count_ = 0;
+    this->sentence_next_ = 0;
+  }
+  this->sentence_jumps_ = 0;
+  this->sentence_k_[this->sentence_next_] = k;
   this->sentence_next_ = (this->sentence_next_ + 1) % SENTENCE_WINDOW;
   if (this->sentence_count_ < SENTENCE_WINDOW)
     this->sentence_count_++;
@@ -180,19 +209,29 @@ void NTPServer::on_update(const gps::GPSData &data) {
   this->apply_(best, start, false);
 }
 
-void NTPServer::apply_(int64_t k, uint64_t mono, bool pps) {
+int64_t NTPServer::predict_k_(uint64_t mono) const {
   int64_t since_last = static_cast<int64_t>(mono - this->k_mono_);
-  int64_t predicted = this->k_us_ + static_cast<int64_t>(this->freq_ * static_cast<double>(since_last));
-  bool step = this->have_k_ && std::llabs(k - predicted) > STEP_US;
+  return this->k_us_ + static_cast<int64_t>(this->freq_ * static_cast<double>(since_last));
+}
+
+void NTPServer::apply_(int64_t k, uint64_t mono, bool pps) {
+  bool step = this->have_k_ && std::llabs(k - this->predict_k_(mono)) > STEP_US;
   if (step)
-    ESP_LOGW(TAG, "Clock off by more than %" PRId64 " ms, stepping", STEP_US / 1000);
-  if (!this->have_anchor_ || step) {
+    ESP_LOGW(TAG, "Clock off by %" PRId64 " ms, stepping", (k - this->predict_k_(mono)) / 1000);
+  // Measure the frequency only between samples of one kind: the sentence delay is not exact.
+  if (!this->have_anchor_ || step || pps != this->anchor_pps_) {
     this->have_anchor_ = true;
+    this->anchor_pps_ = pps;
     this->anchor_k_ = k;
     this->anchor_mono_ = mono;
   } else if (mono - this->anchor_mono_ >= FREQ_BASELINE_US) {
-    this->freq_ = static_cast<double>(k - this->anchor_k_) / static_cast<double>(mono - this->anchor_mono_);
-    ESP_LOGD(TAG, "Local clock runs %.2f ppm %s", std::abs(this->freq_) * 1e6, this->freq_ > 0 ? "slow" : "fast");
+    double freq = static_cast<double>(k - this->anchor_k_) / static_cast<double>(mono - this->anchor_mono_);
+    if (std::abs(freq) <= MAX_FREQ) {
+      this->freq_ = freq;
+      ESP_LOGD(TAG, "Local clock runs %.2f ppm %s", std::abs(freq) * 1e6, freq > 0 ? "slow" : "fast");
+    } else {
+      ESP_LOGW(TAG, "Ignoring a measured frequency error of %.0f ppm", freq * 1e6);
+    }
     this->anchor_k_ = k;
     this->anchor_mono_ = mono;
   }

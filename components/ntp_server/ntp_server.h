@@ -83,6 +83,8 @@ class NTPServer : public Component
 #ifdef USE_NTP_SERVER_GPS
   /// The local microsecond counter, extended to 64 bits. Called at least every 71 minutes (loop()).
   uint64_t mono_us_();
+  /// k that the running clock gives at local time mono.
+  int64_t predict_k_(uint64_t mono) const;
   /// Take a sample: UTC = mono + k at local time mono.
   void apply_(int64_t k, uint64_t mono, bool pps);
 
@@ -95,6 +97,7 @@ class NTPServer : public Component
   /// How much faster UTC runs than the local counter (e.g. 19e-6 for a counter 19 ppm slow).
   double freq_{0};
   bool have_anchor_{false};
+  bool anchor_pps_{false};
   int64_t anchor_k_{0};
   uint64_t anchor_mono_{0};
 
@@ -104,6 +107,8 @@ class NTPServer : public Component
   int64_t sentence_k_[SENTENCE_WINDOW]{};
   uint8_t sentence_count_{0};
   uint8_t sentence_next_{0};
+  /// Sentences in a row that disagreed with the running clock by more than a step.
+  uint8_t sentence_jumps_{0};
 #endif
 
 #ifdef USE_NTP_SERVER_PPS
