@@ -19,7 +19,7 @@ class NTPServer : public Component {
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::AFTER_WIFI; }
 
-  void set_time(time::RealTimeClock *clock) { this->clock_ = clock; }
+  void set_time(time::RealTimeClock *clock);
   void set_port(uint16_t port) { this->port_ = port; }
   void set_stratum(uint8_t stratum) { this->stratum_ = stratum; }
   void set_reference_id(const char *id);
@@ -27,6 +27,7 @@ class NTPServer : public Component {
   void set_offset_us(int32_t offset_us) { this->offset_us_ = offset_us; }
 
  protected:
+  void on_sync_();
   /// A time plus the configured offset.
   struct timeval with_offset_(struct timeval tv) const;
   /// The current time plus the configured offset.

@@ -46,16 +46,23 @@ void NTPServer::set_reference_id(const char *id) {
   memcpy(this->reference_id_, id, std::min(strlen(id), sizeof(this->reference_id_)));
 }
 
-void NTPServer::setup() {
-  this->clock_->add_on_time_sync_callback([this]() {
-    this->last_sync_ms_ = millis();
-    gettimeofday(&this->last_sync_time_, nullptr);
-    if (!this->in_sync_) {
-      ESP_LOGI(TAG, "Time source in sync, serving stratum %u", this->stratum_);
-    }
-    this->in_sync_ = true;
-  });
+void NTPServer::set_time(time::RealTimeClock *clock) {
+  this->clock_ = clock;
+  // Registered here rather than in setup(): components set up earlier (GPS) already run while
+  // setup() waits for WiFi, and the first sync would otherwise be missed until the next one.
+  clock->add_on_time_sync_callback([this]() { this->on_sync_(); });
+}
 
+void NTPServer::on_sync_() {
+  this->last_sync_ms_ = millis();
+  gettimeofday(&this->last_sync_time_, nullptr);
+  if (!this->in_sync_) {
+    ESP_LOGI(TAG, "Time source in sync, serving stratum %u", this->stratum_);
+  }
+  this->in_sync_ = true;
+}
+
+void NTPServer::setup() {
   // IPv4 only: raw lwIP (ESP8266) can have IPv6 enabled without IPv6 sockets.
   this->socket_ = socket::socket_udp_loop_monitored(AF_INET, IPPROTO_IP);
   if (this->socket_ == nullptr) {
